@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Einfach fahren</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+:root{--bg:#e9eef2;--fg:#14222e;--card:#fff;--mute:#566775;--go:#c4155c;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#101c27;--fg:#eef4f8;--card:#1b2b39;--mute:#9db0bf;--go:#ff4f93;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 "Barlow Semi Condensed",system-ui,sans-serif;font-variant-numeric:tabular-nums;padding:calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom));max-width:520px;margin:auto}
+button,input,select{font:inherit;color:var(--fg);background:var(--card);border:2px solid transparent;border-radius:10px;padding:12px;min-width:0}
+button:focus-visible{border-color:var(--go)}
+.row{display:flex;gap:8px;margin-bottom:8px}.row>*{flex:1}
+canvas{width:100%;height:110px;display:block}
+.power{text-align:center;font-size:72px;font-weight:700;line-height:1}
+.power small{font-size:24px;color:var(--mute)}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0;text-align:center}
+.grid div{background:var(--card);border-radius:10px;padding:8px}
+.grid b{display:block;font-size:32px}.grid span,#msg{color:var(--mute)}
+.shift button{font-size:40px;padding:22px 0;background:var(--go);color:#fff}
+.gear{text-align:center;font-size:52px;font-weight:700;align-self:center}
+.leaflet-control-layers-expanded{padding:2px 6px 2px 4px;font:11px/1.3 system-ui,sans-serif;color:#14222e}
+.leaflet-control-layers-selector{width:11px;height:11px;padding:0;margin:0 3px 0 0;vertical-align:-1px}
+.leaflet-control-layers label{margin:0}
+</style>
+</head>
+<body>
+<div class="row"><button id="bT">Kickr verbinden</button><button id="bC">Controller verbinden</button></div>
+<div id="msg">Zuerst den Kickr verbinden, dann lostreten.</div>
+<div style="position:relative"><canvas id="view" style="width:100%;height:340px;display:block;border-radius:10px;margin-top:8px"></canvas><canvas id="mini" width="260" height="260" aria-label="Minimap mit deiner Position" style="display:none;position:absolute;top:8px;right:8px;width:96px;height:96px;border-radius:10px;background:#14222ecc"></canvas></div>
+<div id="done" style="display:none;margin-top:8px;text-align:center"><progress id="bar" max="100" value="0" aria-label="Fortschritt" style="width:100%;accent-color:#ffb000"></progress><div id="prog"></div></div>
+<button id="zoom" style="display:none;width:100%;margin-top:8px">Ganze Strecke zeigen</button>
+<div id="map" style="height:240px;border-radius:10px;margin:8px 0;display:none"></div>
+<canvas id="road"></canvas>
+<div class="power"><span id="p">0</span> <small>Watt</small></div>
+<div class="grid">
+<div><b id="s">0.0</b><span>km/h</span></div><div><b id="c">0</b><span>Kadenz</span></div><div><b id="g">0.0</b><span>Steigung %</span></div>
+<div><b id="t">0:00</b><span>Zeit</span></div><div><b id="d">0.00</b><span>km</span></div><div><b id="a">0</b><span>Ø Watt</span></div>
+</div>
+<div class="row shift"><button id="dn" aria-label="Leichter schalten">−</button><div class="gear">Gang <span id="gear">12</span></div><button id="up" aria-label="Schwerer schalten">+</button></div>
+<div class="row"><select id="mode" aria-label="Gelände"><option value="flat">Flach</option><option value="hills" selected>Hügelig</option><option value="man">Manuell</option><option value="0">Rhein: Mainz–Oppenheim</option><option value="1">Mainz–Ingelheim</option><option value="2">Hügelrunde Lerchenberg</option><option value="3">Mainz–Eltville</option></select><button id="less">Flacher</button><button id="more">Steiler</button></div>
+<div class="row"><label>Fahrer + Rad in kg <input id="kg" type="number" value="85" inputmode="numeric" style="width:100%"></label></div>
+<div class="row"><button id="save">Fahrt exportieren</button><button id="neu">Neue Fahrt</button></div>
+<script>
+const $=id=>document.getElementById(id), say=t=>$('msg').textContent=t;
+const R=[.75,.87,.99,1.11,1.23,1.38,1.53,1.68,1.86,2.04,2.22,2.4,2.61,2.82,3.03,3.24,3.49,3.74,3.99,4.24,4.54,4.84,5.14,5.49];
+let gear=11,power=0,cad=0,wheel=0,speed=0,dist=0,secs=0,work=0,manual=0,grade=0,cp=null,last=0;
+const mass=()=>Math.min(200,Math.max(40,+$('kg').value||85));
+const hill=m=>3*Math.sin(m/320)+2*Math.sin(m/131)+1.2*Math.sin(m/57);
+const ROUTES=[
+ [[50.004,8.277],[49.980,8.302],[49.960,8.312],[49.935,8.325],[49.915,8.340],[49.870,8.342],[49.856,8.360]],
+ [[50.004,8.277],[50.022,8.225],[50.019,8.170],[49.998,8.122],[49.975,8.056]],
+ [[49.999,8.274],[49.981,8.235],[49.966,8.188],[49.941,8.217],[49.929,8.281],[49.960,8.310],[49.999,8.274]],
+ [[50.004,8.277],[50.008,8.282],[50.038,8.235],[50.042,8.190],[50.025,8.117]]];
+let follow=true,route=null,map,line,dot,loadNo=0;
+// Hin und zurück, damit die Fahrt nicht am Ziel endet
+function place(m){const L=route.len;let x=Math.max(0,m-route.start)%(2*L);return x>L?2*L-x:x}
+function routeSlope(m){
+  const n=route.ele.length-1,step=route.len/n,x=place(m),i=Math.min(n-1,Math.floor(x/step));
+  const back=Math.max(0,m-route.start)%(2*route.len)>route.len;
+  const g=(route.ele[i+1]-route.ele[i])/step*100*(back?-1:1);
+  return Math.max(-8,Math.min(10,g));
+}
+function pointAt(x){
+  const c=route.cum;let i=1;while(i<c.length-1&&c[i]<x)i++;
+  const t=Math.min(1,Math.max(0,(x-c[i-1])/(c[i]-c[i-1]||1))),a=route.path[i-1],b=route.path[i];
+  return [a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];
+}
+async function loadRoute(k){
+  const no=++loadNo;say('Strecke wird geladen …');
+  try{
+    const q=ROUTES[k].map(([a,b])=>b+','+a).join(';');
+    let path=null,note='',why='';
+    for(const url of['https://routing.openstreetmap.de/routed-bike/route/v1/driving/','https://router.project-osrm.org/route/v1/driving/']){
+      try{
+        const res=await fetch(url+q+'?overview=full&geometries=geojson',{signal:AbortSignal.timeout?.(8000)});
+        if(!res.ok)throw Error('Fehler '+res.status);
+        path=(await res.json()).routes[0].geometry.coordinates.map(([b,a])=>[a,b]);break;
+      }catch(e){why=e.message}
+    }
+    if(!path){path=ROUTES[k];note=' Ersatzstrecke in geraden Linien, Kartenserver nicht erreichbar ('+why+').'}
+    const meter=(a,b)=>111200*Math.hypot(b[0]-a[0],(b[1]-a[1])*Math.cos(a[0]*Math.PI/180));
+    const cum=[0];for(let i=1;i<path.length;i++)cum.push(cum[i-1]+meter(path[i-1],path[i]));
+    const tmp={path,cum,len:cum.at(-1),ele:[0,0],start:0};
+    route=tmp;const smp=Array.from({length:100},(_,i)=>pointAt(tmp.len*i/99));route=null;
+    let ele=Array(100).fill(0);
+    try{
+      const e=await (await fetch('https://api.open-meteo.com/v1/elevation?latitude='+smp.map(x=>x[0].toFixed(5))+'&longitude='+smp.map(x=>x[1].toFixed(5)))).json();
+      ele=e.elevation.map((v,i,a)=>(a[Math.max(0,i-1)]+v+a[Math.min(99,i+1)])/3);
+    }catch{note+=' Höhen fehlen, die Strecke ist flach.'}
+    if(no!=loadNo||$('mode').value!=String(k))return;
+    tmp.ele=ele;tmp.start=dist;route=tmp;
+    if(window.L){
+    $('map').style.display='block';$('zoom').style.display='block';follow=true;$('zoom').textContent='Ganze Strecke zeigen';
+    if(!map){map=L.map('map');const sat=L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Bilder © Esri, Maxar, Earthstar Geographics'}).addTo(map);
+      const osm=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'});
+      L.control.layers({'Satellit':sat,'Straßenkarte':osm},null,{collapsed:false}).addTo(map);
+      sat.once('tileerror',()=>say('Satellitenbilder laden nicht. In der Karte auf Straßenkarte wechseln.'));dot=L.circleMarker(path[0],{radius:8,color:'#c4155c',fillOpacity:1})}
+    map.invalidateSize();line?.remove();line=L.polyline(path,{color:'#c4155c',weight:4}).addTo(map);
+    dot.setLatLng(path[0]).addTo(map);map.setView(path[0],14);
+    }else note+=' Karte nicht geladen, die Minimap geht trotzdem.';
+    say((tmp.len/1000).toFixed(1)+' km je Richtung.'+note);
+  }catch(e){if(no==loadNo)say('Strecke konnte nicht geladen werden: '+e.message)}
+}
+const slope=m=>route&&$('mode').value!='man'&&!isNaN($('mode').value)?routeSlope(m):$('mode').value=='flat'?0:$('mode').value=='man'?manual:hill(m);
+const force=(v,gr)=>{const a=Math.atan(gr/100);return mass()*9.81*(Math.sin(a)+.004*Math.cos(a))+.19*v*v};
+
+// Schreibzugriffe nacheinander, sonst meldet Bluetooth "busy"
+let queue=Promise.resolve();
+const write=bytes=>cp&&(queue=queue.then(()=>cp.writeValueWithResponse(new Uint8Array(bytes))).catch(e=>say('Senden fehlgeschlagen: '+e.message)));
+function sendLoad(){
+  const k=R[gear]/2.4, f=force(wheel*k,grade)*k;
+  const eff=Math.max(-10,Math.min(20,f/(mass()*9.81)*100));
+  const x=Math.round(eff*100)&0xffff;
+  write([0x11,0,0,x&255,x>>8,0,0]);
+}
+function shift(n){gear=Math.max(0,Math.min(23,gear+n));$('gear').textContent=gear+1;navigator.vibrate?.(30);sendLoad()}
+
+function bikeData(e){
+  const v=e.target.value,f=v.getUint16(0,true);let i=2;
+  if(!(f&1)){wheel=v.getUint16(i,true)/360;i+=2}
+  if(f&2)i+=2;
+  if(f&4){cad=v.getUint16(i,true)/2;i+=2}
+  if(f&8)i+=2;
+  if(f&16)i+=3;
+  if(f&32)i+=2;
+  if(f&64)power=Math.max(0,v.getInt16(i,true));
+}
+async function trainer(){
+  const dev=await navigator.bluetooth.requestDevice({filters:[{services:[0x1826]},{namePrefix:'KICKR'}],optionalServices:[0x1826]});
+  const link=async()=>{
+    const s=await (await dev.gatt.connect()).getPrimaryService(0x1826);
+    const data=await s.getCharacteristic(0x2ad2);
+    data.addEventListener('characteristicvaluechanged',bikeData);await data.startNotifications();
+    const c=await s.getCharacteristic(0x2ad9);await c.startNotifications();
+    cp=c;write([0]);write([7]);say('Kickr verbunden. Gute Fahrt!');
+  };
+  dev.addEventListener('gattserverdisconnected',()=>{cp=null;power=cad=wheel=0;say('Kickr getrennt. Bitte neu verbinden.')});
+  await link();
+}
+
+let held={up:false,down:false};
+function press(up,down){
+  if(up&&!held.up)shift(1);
+  if(down&&!held.down)shift(-1);
+  held={up,down};
+}
+function varint(b,i){let n=0,s=0,x;do{x=b[i++];n+=(x&127)*2**s;s+=7}while(x&128&&i<b.length);return[n,i]}
+function clickData(e){
+  const b=new Uint8Array(e.target.value.buffer);
+  if(b[0]==0x23&&b[1]==8){
+    const on=~varint(b,2)[0]>>>0;
+    press(!!(on&0x3040),!!(on&0x0320)); // +, Y hoch / −, B runter
+  }else if(b[0]==0x37){
+    let i=1,u=false,d=false;
+    while(i<b.length){const t=b[i++];const[v,n]=varint(b,i);i=n;if(t==8)u=v==0;if(t==16)d=v==0}
+    press(u,d);
+  }
+}
+async function clicker(){
+  const OLD='00000001-19ca-4651-86e5-fa29dcdd09d1',ch=n=>`0000000${n}-19ca-4651-86e5-fa29dcdd09d1`;
+  const dev=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'Zwift'}],optionalServices:[0xfc82,OLD]});
+  const g=await dev.gatt.connect();
+  let s,v2=true;
+  try{s=await g.getPrimaryService(0xfc82)}catch{s=await g.getPrimaryService(OLD);v2=false}
+  for(const n of[2,4]){const c=await s.getCharacteristic(ch(n));if(n==2)c.addEventListener('characteristicvaluechanged',clickData);await c.startNotifications()}
+  const rx=await s.getCharacteristic(ch(3));
+  const hello=new Uint8Array([82,105,100,101,79,110,...(v2?[2,3]:[])]);
+  const ping=()=>rx.writeValueWithoutResponse(hello).catch(()=>{});
+  await ping();const timer=setInterval(ping,3000);
+  dev.addEventListener('gattserverdisconnected',()=>{clearInterval(timer);say('Controller getrennt. Taste drücken und neu verbinden.')});
+  say('Controller verbunden.');
+}
+const connect=fn=>async()=>{
+  if(!navigator.bluetooth)return say('Dieser Browser kann kein Bluetooth. Android: Chrome. iPhone: Bluefy.');
+  try{await fn();navigator.wakeLock?.request('screen').catch(()=>{})}catch(e){say('Verbindung fehlgeschlagen: '+e.message)}
+};
+$('bT').onclick=connect(trainer);$('bC').onclick=connect(clicker);
+$('up').onclick=()=>shift(1);$('dn').onclick=()=>shift(-1);
+$('zoom').onclick=()=>{
+  if(!route)return;follow=!follow;
+  if(follow)map.setView(pointAt(place(dist)),14);else map.fitBounds(line.getBounds(),{padding:[20,20]});
+  $('zoom').textContent=follow?'Ganze Strecke zeigen':'Zurück zu mir';
+};
+$('mode').onchange=()=>{$('zoom').style.display='none';const v=$('mode').value;route=null;loadNo++;$('map').style.display='none';if(!isNaN(v))loadRoute(+v)};
+const steer=n=>{$('zoom').style.display='none';$('map').style.display='none';route=null;loadNo++;$('mode').value='man';manual=Math.max(-8,Math.min(15,manual+n))};
+$('more').onclick=()=>steer(1);$('less').onclick=()=>steer(-1);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)navigator.wakeLock?.request('screen').catch(()=>{})});
+
+function draw(){
+  const c=$('road'),w=c.width=c.clientWidth,h=c.height=110,x=c.getContext('2d');
+  const col=n=>getComputedStyle(document.body).getPropertyValue(n);
+  let y=0;const pts=[];
+  for(let i=0;i<=60;i++){pts.push(y);y+=slope(dist+i*10)/10}
+  const lo=Math.min(...pts),span=Math.max(10,Math.max(...pts)-lo);
+  const py=v=>h-12-(v-lo)/span*(h-30);
+  x.beginPath();x.moveTo(0,h);pts.forEach((v,i)=>x.lineTo(i*w/60,py(v)));x.lineTo(w,h);
+  x.fillStyle=col('--card');x.fill();
+  x.fillStyle=col('--go');x.beginPath();x.arc(8,py(pts[0])-7,7,0,7);x.fill();
+}
+let pts=[];
+try{const o=JSON.parse(localStorage.getItem('fahrt'));if(o){pts=o.pts;dist=o.dist;secs=o.secs;work=o.work}}catch{}
+const store=()=>{try{localStorage.setItem('fahrt',JSON.stringify({pts,dist,secs,work}))}catch{say('Zwischenspeichern geht nicht. Vor dem Schließen exportieren.')}};
+function tcx(){
+  const iso=t=>new Date(t).toISOString(),start=iso(pts[0][0]);
+  const rows=pts.map(([t,w,c,v,d])=>`<Trackpoint><Time>${iso(t)}</Time><DistanceMeters>${d}</DistanceMeters><Cadence>${Math.min(254,c)}</Cadence><Extensions><TPX xmlns="http://www.garmin.com/xmlschemas/ActivityExtension/v2"><Speed>${v}</Speed><Watts>${w}</Watts></TPX></Extensions></Trackpoint>`).join('');
+  return `<?xml version="1.0" encoding="UTF-8"?><TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2"><Activities><Activity Sport="Biking"><Id>${start}</Id><Lap StartTime="${start}"><TotalTimeSeconds>${Math.round(secs)}</TotalTimeSeconds><DistanceMeters>${Math.round(dist)}</DistanceMeters><Calories>${Math.round(work/1000)}</Calories><Intensity>Active</Intensity><TriggerMethod>Manual</TriggerMethod><Track>${rows}</Track></Lap></Activity></Activities></TrainingCenterDatabase>`;
+}
+$('save').onclick=()=>{
+  if(!pts.length)return say('Noch nichts aufgezeichnet. Erst lostreten.');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([tcx()],{type:'application/vnd.garmin.tcx+xml'}));
+  a.download='fahrt-'+new Date(pts[0][0]).toISOString().slice(0,16).replace(':','-')+'.tcx';
+  a.click();say('Datei erstellt: '+a.download);
+};
+let sure=0;
+$('neu').onclick=()=>{
+  if(Date.now()-sure>4000){sure=Date.now();return say('Zum Löschen der Fahrt noch einmal tippen.')}
+  pts=[];dist=secs=work=speed=0;if(route)route.start=0;store();say('Neue Fahrt.');
+};
+let doneLine;
+function progress(){
+  const back=Math.max(0,dist-route.start)%(2*route.len)>route.len,x=place(dist),c=route.cum;
+  const part=route.path.filter((_,i)=>back?c[i]>x:c[i]<x),me=pointAt(x);
+  const way=back?route.len-x:x;
+  return{me,part:back?[me,...part]:[...part,me],way,pct:Math.round(way/route.len*100)};
+}
+// Minimap: ganze Strecke, Norden oben, eigene Position
+function mini(){
+  const c=$('mini');c.style.display=route?'block':'none';$('done').style.display=route?'block':'none';if(!route){doneLine?.remove();doneLine=null;return}
+  const x=c.getContext('2d'),P=route.path,k=Math.cos(P[0][0]*Math.PI/180);
+  const xs=P.map(q=>q[1]*k),ys=P.map(q=>q[0]),x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);
+  const f=200/Math.max(x1-x0,y1-y0,1e-6);
+  const to=q=>[130+(q[1]*k-(x0+x1)/2)*f,122-(q[0]-(y0+y1)/2)*f];
+  const dot=(q,r,col)=>{x.fillStyle=col;x.beginPath();x.arc(...to(q),r,0,7);x.fill()};
+  x.clearRect(0,0,260,260);x.strokeStyle='#fff';x.lineWidth=6;x.lineJoin='round';x.beginPath();P.forEach(q=>x.lineTo(...to(q)));x.stroke();
+  dot(P[0],9,'#4ad06a');dot(P.at(-1),9,'#9db0bf');
+  const{me,part,way,pct}=progress();
+  x.strokeStyle='#ffd21f';x.lineWidth=10;x.beginPath();part.forEach(q=>x.lineTo(...to(q)));x.stroke();
+  dot(me,16,'#fff');dot(me,11,'#ff2f7d');
+  x.fillStyle='#fff';x.font='bold 30px sans-serif';x.textAlign='center';x.fillText(pct+' % geschafft',130,250);
+  const km=v=>(v/1000).toFixed(1).replace('.',',');
+  $('prog').textContent=`${km(way)} von ${km(route.len)} km, noch ${km(route.len-way)} km`;
+  $('bar').value=pct;
+  if(map){doneLine??=L.polyline([],{color:'#ffb000',weight:6}).addTo(map);doneLine.setLatLngs(part).bringToFront();dot.bringToFront?.()}
+}
+function tick(){
+  const now=Date.now(),dt=Math.min(2,(now-(last||now))/1000);last=now;
+  grade=slope(dist);
+  for(let i=0;i<10;i++){
+    speed=Math.max(0,speed+(power/Math.max(speed,2)-force(speed,grade))/mass()*dt/10);
+  }
+  if(power>0||cad>0){secs+=dt;work+=power*dt}
+  dist+=speed*dt;
+  if(power>0||cad>0){pts.push([now,power,Math.round(cad),+speed.toFixed(2),+dist.toFixed(1)]);if(pts.length%10==0)store()}
+  $('p').textContent=power;$('c').textContent=Math.round(cad);$('s').textContent=(speed*3.6).toFixed(1);
+  $('g').textContent=grade.toFixed(1);$('d').textContent=(dist/1000).toFixed(2);
+  $('t').textContent=Math.floor(secs/60)+':'+String(Math.floor(secs%60)).padStart(2,'0');
+  $('a').textContent=secs?Math.round(work/secs):0;
+  if(route){const q=pointAt(place(dist));dot?.setLatLng(q);if(follow)map?.panTo(q)}
+  sendLoad();draw();mini();
+}
+setInterval(tick,1000);tick();
+
+// 3D-Fahransicht: Fahrer bleibt im Ursprung, die Welt zieht vorbei
+let shown=0,pedal=0,prev=0,bend=0,rise=0;
+function heading(m){const a=pointAt(place(m)),b=pointAt(place(m+25));return Math.atan2((b[1]-a[1])*.64,b[0]-a[0])}
+const rnd=n=>{const v=Math.sin(n*127.1)*43758.5453;return v-Math.floor(v)};
+function start3d(){
+  const T=THREE,V=(x,y,z)=>new T.Vector3(x,y,z);
+  const ren=new T.WebGLRenderer({canvas:$('view'),antialias:true});
+  ren.setPixelRatio(Math.min(2,devicePixelRatio));ren.shadowMap.enabled=true;
+  const world=new T.Scene();world.background=new T.Color('#a9d4f2');world.fog=new T.Fog('#c4e0f4',70,270);
+  const cam=new T.PerspectiveCamera(58,1,.1,900);
+  world.add(new T.HemisphereLight('#dff0ff','#5a6b3a',.75));
+  const sun=new T.DirectionalLight('#fff1d0',.85);sun.position.set(12,20,8);sun.castShadow=true;
+  Object.assign(sun.shadow.camera,{left:-14,right:14,top:14,bottom:-14});sun.shadow.mapSize.set(1024,1024);world.add(sun);
+  const mats={},mat=c=>mats[c]||(mats[c]=new T.MeshLambertMaterial({color:c}));
+  const G={box:new T.BoxGeometry(1,1,1),cyl:new T.CylinderGeometry(1,1,1,8),cone:new T.ConeGeometry(1,1,8),ball:new T.IcosahedronGeometry(1,1),roof:new T.CylinderGeometry(1,1,1,3)};
+  const mesh=(par,g,col,x,y,z,sx=1,sy=sx,sz=sx)=>{const m=new T.Mesh(g,mat(col));m.position.set(x,y,z);m.scale.set(sx,sy,sz);par.add(m);return m};
+  const group=par=>{const g=new T.Group();par.add(g);return g};
+  const curve=d=>({x:bend*(d/90)**2*14,y:rise*Math.max(0,d)/100});
+  // Boden, Straße und Wasser als Bänder
+  const ribbon=(col,lift)=>{
+    const g=new T.PlaneGeometry(1,1,1,70),m=new T.Mesh(g,mat(col));m.frustumCulled=false;m.receiveShadow=true;world.add(m);
+    m.set=(a,b)=>{const p=g.attributes.position;for(let i=0;i<=70;i++){const d=i*4.2-12,c=curve(d);p.setXYZ(i*2,c.x+b,c.y+lift,-d);p.setXYZ(i*2+1,c.x+a,c.y+lift,-d)}p.needsUpdate=true;g.computeVertexNormals()};
+    return m;
+  };
+  const left=ribbon('#6ea843',0),right=ribbon('#6ea843',0),gravel=ribbon('#2f4a22',.02),road=ribbon('#3d444c',.04),
+    edgeL=ribbon('#f2f2f2',.06),edgeR=ribbon('#f2f2f2',.06),water=ribbon('#3a7fb6',.03),bank=ribbon('#cdb98a',.025);
+  const dashes=Array.from({length:30},()=>mesh(world,G.box,'#ffffff',0,0,0,.12,.02,2.2));
+  const curbs=Array.from({length:180},()=>mesh(world,G.box,'#ffffff',0,0,0,.34,.2,2));
+  // Objekte am Straßenrand, werden wiederverwendet
+  function tree(g){mesh(g,G.cyl,'#6b4a2f',0,1.2,0,.22,2.4,.22);for(const[x,y,z,r,c]of[[0,3.4,0,1.5,'#3f7f36'],[-.9,2.8,.3,1,'#2f6b30'],[.9,3,-.2,1.1,'#4c9140'],[.1,4.3,.1,.9,'#62a64c']])mesh(g,G.ball,c,x,y,z,r).castShadow=true}
+  function pine(g){mesh(g,G.cyl,'#5d4029',0,.6,0,.2,1.2,.2);for(let i=0;i<3;i++)mesh(g,G.cone,'#2a5c33',0,2+i*1.1,0,1.6-i*.35,2,1.6-i*.35).castShadow=true}
+  function house(g,n){
+    const col=['#f1e3c6','#e8b9a0','#cfd9e0','#e6d08a','#f6f4ee'][n%5];
+    mesh(g,G.box,col,0,2.2,0,4,4.4,4.6).castShadow=true;
+    const r=mesh(g,G.roof,'#9a3f32',0,5.1,0,2.7,4.9,1.5);r.rotation.x=-Math.PI/2;
+    mesh(g,G.box,'#77413a',1,6,0,.5,1.4,.5);mesh(g,G.box,'#5a3a28',0,.8,2.32,.8,1.6,.08);
+    for(const y of[1.3,3.2])for(const x of[-1.3,1.3]){mesh(g,G.box,'#ffffff',x,y,2.31,.9,1.1,.06);mesh(g,G.box,'#46637d',x,y,2.35,.72,.92,.05)}
+    for(const y of[1.3,3.2])for(const x of[-2.02,2.02])for(const z of[-1.2,1.2])mesh(g,G.box,'#46637d',x,y,z,.06,.95,.8);
+  }
+  function vines(g){for(let i=-2;i<=2;i++){mesh(g,G.cyl,'#6b4a2f',i*1.3,.5,0,.07,1,.07);mesh(g,G.ball,'#5a9431',i*1.3,1.1,0,.55,.5,1.8);mesh(g,G.ball,'#5b2d6e',i*1.3+.35,.8,.6,.14,.22,.14)}}
+  const slots=[];
+  for(const q of[-1,1])for(let i=0;i<40;i++){
+    const g=group(world),kinds=[group(g),group(g),group(g),group(g)];
+    tree(kinds[0]);pine(kinds[1]);house(kinds[2],i);vines(kinds[3]);
+    const post=group(world);mesh(post,G.cyl,'#eeeeee',0,.5,0,.07,1,.07);mesh(post,G.box,'#222222',0,.85,0,.16,.18,.16);
+    const bush=mesh(world,G.ball,'#4f8a35',0,0,0,.6,.45,.6);
+    slots.push({q,i,g,kinds,post,bush});
+  }
+  const ships=[0,1,2].map(i=>{const g=group(world);mesh(g,G.box,'#2d3b4a',0,.6,0,5,1.2,22);mesh(g,G.box,'#f2f2f2',0,1.8,4,4,1.2,8);mesh(g,G.box,'#c0392b',0,3,6,1.2,1.4,1.2);return g});
+  const hills=group(world);
+  for(let i=0;i<14;i++)mesh(hills,G.ball,i%2?'#6f9a6a':'#86ab8c',-300+i*46,-8,-275-rnd(i)*40,40,22+rnd(i+4)*25,20);
+  const dom=group(world);for(const[x,h]of[[-7,44],[8,33]]){mesh(dom,G.box,'#a5544a',x,h/2,0,7,h,7);mesh(dom,G.cone,'#6d8f86',x,h+8,0,5,16,5)}mesh(dom,G.box,'#b0645a',0,9,0,28,18,8);dom.position.set(-45,0,-235);
+  const clouds=Array.from({length:8},(_,i)=>{const g=group(world);for(let j=0;j<4;j++){const m=new T.Mesh(G.ball,new T.MeshBasicMaterial({color:'#ffffff',fog:false}));m.position.set(j*6-9,rnd(i+j)*3,0);m.scale.set(7,4,4);g.add(m)}g.position.set(-200+i*58,55+rnd(i)*30,-330);return g});
+  // Fahrer und Rad
+  const bike=group(world),up=V(0,1,0);
+  const limb=(col,r,a,b)=>{const m=mesh(bike,G.cyl,col,0,0,0,r,1,r);m.castShadow=true;m.join=(a,b)=>{const d=b.clone().sub(a);m.position.copy(a).addScaledVector(d,.5);m.scale.y=d.length();m.quaternion.setFromUnitVectors(up,d.normalize())};if(a)m.join(a,b);return m};
+  const wheels=[-.55,.55].map(z=>{const w=group(bike);w.position.set(0,.34,z);w.rotation.y=Math.PI/2;
+    const t=new T.Mesh(new T.TorusGeometry(.33,.028,8,32),mat('#14181c'));t.castShadow=true;w.add(t);
+    const sp=group(w);for(let i=0;i<6;i++)mesh(sp,G.box,'#b8c0c8',0,0,0,.64,.008,.008).rotation.z=i*Math.PI/6;return sp});
+  const bb=V(0,.34,.1),seat=V(0,.92,.25),head=V(0,.86,-.38),rear=V(0,.34,.55),front=V(0,.34,-.55);
+  for(const[a,b]of[[bb,seat],[bb,head],[seat,head],[rear,bb],[rear,seat],[front,head]])limb('#e6e9ec',.022,a,b);
+  limb('#222222',.02,V(-.24,.98,-.42),V(.24,.98,-.42));limb('#222222',.02,head,V(0,.98,-.42));
+  const hip=V(0,1.02,.22),neck=V(0,1.45,-.14);
+  limb('#d1175a',.15,hip,neck);mesh(bike,G.ball,'#d1175a',0,1.4,-.1,.22,.14,.15);mesh(bike,G.ball,'#1c2430',0,1.02,.22,.17,.12,.15);
+  for(const q of[-1,1]){const s=V(q*.2,1.4,-.1),e=V(q*.27,1.17,-.22),h=V(q*.22,1,-.42);limb('#d1175a',.055,s,e);limb('#c98f64',.042,e,h);mesh(bike,G.ball,'#111111',h.x,h.y,h.z,.05)}
+  mesh(bike,G.ball,'#c98f64',0,1.6,-.24,.11);mesh(bike,G.ball,'#f4f6f8',0,1.69,-.23,.14,.1,.18).castShadow=true;
+  const legs=[-1,1].map(q=>({q,thigh:limb('#1c2430',.08),shin:limb('#c98f64',.052),crank:limb('#c9cdd2',.018),shoe:mesh(bike,G.box,'#ffffff',0,0,0,.1,.07,.24)}));
+
+  return function frame(now){
+    requestAnimationFrame(frame);
+    const dt=Math.min(.1,(now-prev)/1000)||0;prev=now;
+    const target=dist+speed*Math.min(1,(Date.now()-last)/1000);
+    shown=Math.abs(target-shown)>30?target:shown+speed*dt+(target-shown-speed*dt)*.05;
+    pedal+=cad/60*6.283*dt;
+    const c=$('view'),W=c.clientWidth,H=c.clientHeight;
+    if(c.width!=Math.floor(W*ren.getPixelRatio())){ren.setSize(W,H,false);cam.aspect=W/H;cam.updateProjectionMatrix()}
+    let turn=0;if(route){turn=heading(shown+60)-heading(shown);turn=Math.atan2(Math.sin(turn),Math.cos(turn))}
+    bend+=(Math.max(-1,Math.min(1,turn))-bend)*.03;rise+=(slope(shown+30)-rise)*.03;
+    const v=$('mode').value;let side=0;
+    if(route&&v!='2'){side=v=='1'?1:-1;if(Math.max(0,shown-route.start)%(2*route.len)>route.len)side=-side}
+    const put=(o,d,x,y=0)=>{const p=curve(d);o.position.set(p.x+x,p.y+y,-d)};
+    left.set(-160,side<0?-11:-3.9);right.set(side>0?11:3.9,160);
+    gravel.set(-3.9,3.9);curbs.forEach((m,i)=>{const j=i>>1,id=Math.floor(shown/2)+j;put(m,id*2-shown-8,i%2?3.15:-3.15,.1);const col=mat(id%2?'#ffffff':'#d4202a');m.material=col});road.set(-3,3);edgeL.set(-2.85,-2.62);edgeR.set(2.62,2.85);
+    water.visible=bank.visible=!!side;
+    if(side){water.set(side*15,side*160);bank.set(side*11,side*15)}
+    dashes.forEach((m,i)=>put(m,((i*6-shown)%180+180)%180-10,0,.07));
+    for(const s of slots){
+      const id=Math.floor(shown/6)+((s.i-Math.floor(shown/6))%40+40)%40-2,d=id*6-shown,k=id*2+(s.q>0),t=rnd(k);
+      const zone=Math.floor(rnd(Math.floor(id/16)+(s.q>0?50:0))*3);
+      const wet=s.q==side;
+      const kind=zone==0?3:zone==1&&id%2==0?2:t<.3?1:0;
+      s.kinds.forEach((g,j)=>g.visible=j==kind);
+      s.g.visible=!wet||id%3==0;
+      const off=wet?9:kind==2?11+t*4:kind==3?8:7+t*9;
+      put(s.g,d,s.q*off);s.g.rotation.y=kind==2?-s.q*Math.PI/2:0;s.g.scale.setScalar(kind<2?.8+t*.6:1);
+      put(s.post,d,s.q*3.6);put(s.bush,d+3,s.q*(4.4+t*1.5),.2);s.bush.visible=!wet&&t>.4;
+    }
+    ships.forEach((g,i)=>{g.visible=!!side;put(g,((i*110+40-shown*.6)%330+330)%330-30,side*(30+i*9))});
+    clouds.forEach((g,i)=>g.position.x=((i*58+now*.002-bend*40)%470+470)%470-235);
+    dom.position.x=-45-bend*60;
+    wheels.forEach(w=>w.rotation.z=-shown/.34);
+    for(const l of legs){
+      const a=pedal+(l.q>0?Math.PI:0),foot=V(l.q*.14,.34+Math.sin(a)*.17,.1-Math.cos(a)*.17),h=V(l.q*.1,1,.22);
+      const knee=h.clone().add(foot).multiplyScalar(.5).add(V(l.q*.03,.08,-.24));
+      l.thigh.join(h,knee);l.shin.join(knee,foot);l.crank.join(V(l.q*.09,.34,.1),foot);l.shoe.position.copy(foot);
+    }
+    bike.rotation.z=cad?Math.sin(pedal)*.015:0;
+    const p=curve(14);cam.position.set(1.1,2.5,3.8);cam.lookAt(p.x*.6,1+p.y*.6,-9);
+    ren.render(world,cam);
+  };
+}
+try{requestAnimationFrame(start3d())}catch(e){say('3D-Ansicht nicht verfügbar: '+e.message)}
+</script>
+</body>
+</html>
